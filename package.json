@@ -1,6 +1,6 @@
 {
   "name": "pi-alibaba-models",
-  "version": "2.1.9",
+  "version": "2.2.0",
   "description": "The complete Alibaba provider for pi — Plan subscription + Cloud pay-per-token, International + China endpoints, Anthropic + OpenAI shapes, native thinking levels, and DashScope image generation. Qwen 4 Max, Qwen 3.8 Max, Qwen 3.7 Plus, DeepSeek V4 Pro, Kimi K3.1 Pro, GLM-5.3, MiniMax M3.1 Flash.",
   "author": "Francesco Frapporti <effedue@gmail.com>",
   "license": "MIT",

@@ -43,7 +43,9 @@ import {
   readCacheLog,
   resolveWarmSettings,
   summarizeCacheLog,
+  warmIntervalSeconds,
   warmingDecisionOverride,
+  type CacheKind,
   type CacheWarmer,
   type CacheUsage,
   type WarmMode,
@@ -278,10 +280,14 @@ interface AlibabaConfig {
   // ── Prompt cache ────────────────────────────────────────────────────
   // Cache warming for Cloud sessions; see extensions/cache-warm.ts for why the
   // default is an engine of our own rather than pi's. Absent = defaults
-  // (`extension`, 216 s refresh, 4 h horizon, 20k-token floor, telemetry on).
+  // (`extension`, 216 s refresh for an explicit block, 480 s for an implicit
+  // one, 4 h horizon, 20k-token floor, telemetry on). The two intervals differ
+  // because the stores do: measured 2026-12-01, an explicit block dies between
+  // 4 and 6 minutes while an implicit one still hits at 12.
   cacheWarm?: {
     mode?: "off" | "pi" | "extension";
     refreshSeconds?: number;
+    implicitRefreshSeconds?: number;
     horizonMinutes?: number;
     minPromptTokens?: number;
     telemetry?: boolean;
@@ -726,9 +732,13 @@ function capsFor(id: string): FamilyCaps {
 // schedule reproduces the configured refresh interval, while `extension` (the
 // default) and `off` declare nothing and pi's warmer stays out of the way —
 // two engines refreshing the same block would only burn quota.
-const promptCacheFor = (id: string, warm: WarmSettings): ChatModelConfig["promptCache"] => {
-  if (!capsFor(id).cache || warm.mode !== "pi") return undefined;
-  return { short: declaredCacheTtlSeconds(warm.refreshSeconds) };
+const promptCacheFor = (
+  id: string,
+  warm: WarmSettings,
+  kind: CacheKind = cloudCacheKind(id),
+): ChatModelConfig["promptCache"] => {
+  if (kind === "none" || warm.mode !== "pi") return undefined;
+  return { short: declaredCacheTtlSeconds(warmIntervalSeconds(kind, warm)) };
 };
 
 // Plan keeps pi's own warmer: this extension's engine captures Cloud requests
@@ -1325,9 +1335,36 @@ export function modelCachesPrompt(
   id: string,
   catalog: ReadonlyMap<string, CatalogEntry> = cloudCatalog,
 ): boolean {
+  return cloudCacheKind(id, catalog) !== "none";
+}
+
+/**
+ * Which store a model's prompt cache lives in, read from the same price rows the
+ * cards are priced from: an explicit/session-cache pair means a 5-minute block
+ * that a hit renews, `input_token_cache` alone means the implicit store.
+ *
+ * This decides the warm interval, and the two lifetimes are not the same
+ * (measured 2026-12-01, `docs/notes/2026-12-01-cache-ttl-small-contexts.md`):
+ * explicit is alive at 4 minutes and gone at 6, implicit still hits at 12 and
+ * missed at 55. One interval for both either over-warms the implicit half or
+ * expires the explicit half.
+ *
+ * With no catalog rows (a boot served from the compatible-mode listing, or the
+ * login seed) the family table says whether the family caches at all but not
+ * which store. Those fall back to `explicit` — the short interval — because
+ * over-warming costs quota while under-warming costs a full-price rewrite.
+ * Exported so the kind is testable without a network fetch.
+ */
+export function cloudCacheKind(
+  id: string,
+  catalog: ReadonlyMap<string, CatalogEntry> = cloudCatalog,
+): CacheKind {
   const p = catalog.get(id)?.prices;
-  if (p) return p.explicitCache || p.implicitRead > 0;
-  return capsFor(id).cache === true;
+  if (p) {
+    if (p.explicitCache) return "explicit";
+    return p.implicitRead > 0 ? "implicit" : "none";
+  }
+  return capsFor(id).cache === true ? "explicit" : "none";
 }
 
 export function buildCloudModels(
@@ -1382,7 +1419,7 @@ export function buildCloudModels(
       contextWindow: win.window,
       cost,
       maxTokens: resolveMaxTokens(m.id, api, outputCap ?? 0),
-      promptCache: promptCacheFor(m.id, warm),
+      promptCache: promptCacheFor(m.id, warm, cloudCacheKind(m.id, catalog)),
       thinkingLevelMap: tc?.thinkingLevelMap,
       compat: mergeCompat(m.compat, tc, openai),
       // DashScope's session cache makes multi-turn prefix hits predictable on
@@ -2403,6 +2440,14 @@ const REFRESH_PRESETS = [
   { value: 216, label: "216 s — 84 s of margin, 17 refreshes/h (default)" },
   { value: 270, label: "270 s — 30 s of margin, 13 refreshes/h (pi-like)" },
 ];
+// Implicit-cache families keep their block far longer than the explicit 5-minute
+// one: measured 2026-12-01, still hitting at 12 minutes, so the default sits at
+// 8 minutes — the same 72 % of the lifetime the explicit path uses.
+const IMPLICIT_REFRESH_PRESETS = [
+  { value: 216, label: "216 s — same as explicit: safest, most quota" },
+  { value: 480, label: "480 s — 8 min, 4 min under the measured bound (default)" },
+  { value: 600, label: "600 s — 10 min, 2 min of margin" },
+];
 const HORIZON_PRESETS = [
   { value: 60, label: "1 hour" },
   { value: 240, label: "4 hours (default)" },
@@ -2445,11 +2490,14 @@ function cacheStatusLines(cfg: AlibabaConfig, warmer: CacheWarmer, logPath: stri
   const engine = s.mode === "off"
     ? "off"
     : s.mode === "pi"
-      ? `pi (~${s.refreshSeconds}s refresh, pi's 30 min idle / 60 min streaming caps)`
-      : `extension (${s.refreshSeconds}s refresh, ${s.horizonMinutes}m horizon, ≥${s.minPromptTokens.toLocaleString("en-US")} tokens)`;
+      ? `pi (~${s.refreshSeconds}s explicit / ${s.implicitRefreshSeconds}s implicit refresh, pi's 30 min idle / 60 min streaming caps)`
+      : `extension (${s.refreshSeconds}s explicit / ${s.implicitRefreshSeconds}s implicit refresh, ${s.horizonMinutes}m horizon, ≥${s.minPromptTokens.toLocaleString("en-US")} tokens)`;
   const live = s.mode === "extension"
     ? st.running
-      ? ` — next warm in ${Math.max(0, Math.round(((st.nextWarmAt ?? Date.now()) - Date.now()) / 1000))}s`
+      ? ` — next warm in ${Math.max(0, Math.round(((st.nextWarmAt ?? Date.now()) - Date.now()) / 1000))}s` +
+        // Which of the two intervals is in force for the captured model: the
+        // explicit block needs 216 s, an implicit store is good for 480.
+        ` (every ${st.template?.intervalSeconds ?? s.refreshSeconds}s for ${st.template?.model ?? "this model"})`
       : ` — idle (${st.reason ?? "no request captured yet"})`
     : "";
   const counters = st.warms
@@ -2549,11 +2597,12 @@ async function cacheWarmMenu(ctx: ExtensionCommandContext, warmer: CacheWarmer, 
       ? `arming${st.nextWarmAt ? `, next in ${Math.max(0, Math.round((st.nextWarmAt - Date.now()) / 1000))}s` : ""}`
       : `idle (${st.reason ?? "no request captured yet"})`;
     const choice = await ctx.ui.select(
-      `Cache warming — ${s.mode}, refresh ${s.refreshSeconds}s, horizon ${s.horizonMinutes}m, ≥${s.minPromptTokens.toLocaleString("en-US")} tokens\n` +
+      `Cache warming — ${s.mode}, refresh ${s.refreshSeconds}s explicit / ${s.implicitRefreshSeconds}s implicit, horizon ${s.horizonMinutes}m, ≥${s.minPromptTokens.toLocaleString("en-US")} tokens\n` +
       `Engine: ${state}; ${st.warms} warms (${st.hits} hits, ${st.rewrites} rewrites, ${st.blind} blind, ${st.failures} failed)`,
       [
         "Engine…",
-        "Refresh interval…",
+        "Refresh interval (explicit cache)…",
+        "Refresh interval (implicit cache)…",
         "Horizon (how long to keep warming)…",
         "Minimum prompt size…",
         "Telemetry log (alibaba-cache.jsonl)",
@@ -2570,12 +2619,20 @@ async function cacheWarmMenu(ctx: ExtensionCommandContext, warmer: CacheWarmer, 
       if (mode) patch({ mode });
       continue;
     }
-    if (choice === "Refresh interval…") {
+    if (choice.startsWith("Refresh interval (explicit")) {
       const v = await preset(
-        "Seconds between refreshes (the block lives 300 s):",
+        "Seconds between refreshes of a 5-minute explicit block:",
         REFRESH_PRESETS, s.refreshSeconds, "Custom refresh seconds (60–270):",
       );
       if (v !== undefined) patch({ refreshSeconds: v });
+      continue;
+    }
+    if (choice.startsWith("Refresh interval (implicit")) {
+      const v = await preset(
+        "Seconds between refreshes of an implicit block (measured: still hits at 12 min):",
+        IMPLICIT_REFRESH_PRESETS, s.implicitRefreshSeconds, "Custom refresh seconds (60–690):",
+      );
+      if (v !== undefined) patch({ implicitRefreshSeconds: v });
       continue;
     }
     if (choice.startsWith("Horizon")) {
@@ -2823,7 +2880,8 @@ export default async function (pi: ExtensionAPI) {
     // warmer skips summaries the same way, by routing id.
     if (headers) {
       const warmCtx = contextId(outgoing, model.api);
-      if (!modelCachesPrompt(model.id)) {
+      const kind = cloudCacheKind(model.id);
+      if (kind === "none") {
         // Warming a model with no cache rows would buy nothing and spend quota.
         warmer.invalidate(`${model.id} has no prompt caching`);
       } else {
@@ -2840,6 +2898,9 @@ export default async function (pi: ExtensionAPI) {
           // The credential this request was dispatched with, signed: a replay
           // is refused once the process moves to another one.
           cred: credentialSignature(readCloudKey()),
+          // 216 s for a 5-minute explicit block, 480 s for the implicit store
+          // that was still hitting at 12 minutes (measured 2026-12-01).
+          intervalSeconds: warmIntervalSeconds(kind, warmSettings()),
         });
         warmer.noteInFlight(true);
       }

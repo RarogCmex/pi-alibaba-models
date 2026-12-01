@@ -59,10 +59,31 @@ const INFLIGHT_RETRY_MS = 2_000;
 
 export type WarmMode = "off" | "pi" | "extension";
 
+/**
+ * Which store a model's prompt cache lives in. The two have different
+ * lifetimes, measured on 2026-12-01 at a ~4–5k-token prefix with one unique
+ * prefix per time point (`docs/notes/2026-12-01-cache-ttl-small-contexts.md`):
+ * the **explicit** session block is alive at 4 minutes and gone at 6, and the
+ * **implicit** store still hits at 12 minutes (25 minutes disagreed between two
+ * runs, 55 missed). One interval for both therefore either over-warms the
+ * implicit half or expires the explicit half.
+ */
+export type CacheKind = "explicit" | "implicit" | "none";
+
+/** The reproducible lifetime of an implicit block: 12 minutes. */
+export const IMPLICIT_CACHE_TTL_SECONDS = 12 * 60;
+
 export interface WarmSettings {
   mode: WarmMode;
-  /** Seconds between refreshes. Must stay clearly under the 5-minute TTL. */
+  /** Seconds between refreshes for an explicit (5-minute) block. */
   refreshSeconds: number;
+  /**
+   * Seconds between refreshes for an implicit-cache family. Defaults to 480 s:
+   * the measured reproducible bound is 720 s, and the explicit path keeps the
+   * same 72 % ratio (216 of 300), so a refresh lands with a margin rather than
+   * on the boundary. Anything at or above the bound is rejected at parse time.
+   */
+  implicitRefreshSeconds: number;
   /** Keep warming this long after the last real request. */
   horizonMinutes: number;
   /** Below this prompt size a cold start is fast enough that warming is noise. */
@@ -74,6 +95,7 @@ export interface WarmSettings {
 export const DEFAULT_WARM_SETTINGS: WarmSettings = {
   mode: "extension",
   refreshSeconds: 216,
+  implicitRefreshSeconds: 480,
   horizonMinutes: 240,
   minPromptTokens: 20_000,
   telemetry: true,
@@ -98,6 +120,7 @@ const setting = (v: unknown, dflt: number, lo: number, hi: number): number => {
 export function resolveWarmSettings(raw: {
   mode?: unknown;
   refreshSeconds?: unknown;
+  implicitRefreshSeconds?: unknown;
   horizonMinutes?: unknown;
   minPromptTokens?: unknown;
   telemetry?: unknown;
@@ -107,10 +130,28 @@ export function resolveWarmSettings(raw: {
   return {
     mode,
     refreshSeconds: setting(raw.refreshSeconds, d.refreshSeconds, 60, DASHSCOPE_CACHE_TTL_SECONDS - 30),
+    // Upper bound is the measured reproducible lifetime minus the same 30 s of
+    // margin the explicit path uses: a refresh scheduled at or past the bound
+    // pays a full-price rewrite instead of a read.
+    implicitRefreshSeconds: setting(
+      raw.implicitRefreshSeconds,
+      d.implicitRefreshSeconds,
+      60,
+      IMPLICIT_CACHE_TTL_SECONDS - 30,
+    ),
     horizonMinutes: setting(raw.horizonMinutes, d.horizonMinutes, 1, 24 * 60),
     minPromptTokens: setting(raw.minPromptTokens, d.minPromptTokens, 0, 5_000_000),
     telemetry: raw.telemetry === undefined ? d.telemetry : raw.telemetry !== false,
   };
+}
+
+/**
+ * The interval a model's cache kind warrants. `none` never reaches here (such a
+ * model is not warmed at all), and an unknown kind is collapsed to `explicit` by
+ * the caller, so the short, safe interval is what a guess gets.
+ */
+export function warmIntervalSeconds(kind: CacheKind, settings: WarmSettings): number {
+  return kind === "implicit" ? settings.implicitRefreshSeconds : settings.refreshSeconds;
 }
 
 /**
@@ -152,6 +193,12 @@ export interface WarmState {
   failures: number;
   /** Consecutive replays that reported no renewal. */
   blind: number;
+  /**
+   * Interval this context warrants, from the model's cache kind (see
+   * `warmIntervalSeconds`). Absent means the caller has no per-model knowledge
+   * and `settings.refreshSeconds` applies.
+   */
+  intervalSeconds?: number;
 }
 
 export type WarmPlan =
@@ -179,7 +226,8 @@ export function planWarm(state: WarmState, settings: WarmSettings, now: number):
     return { action: "stop", reason: `prompt under ${settings.minPromptTokens.toLocaleString("en-US")} tokens` };
   }
   const horizonMs = settings.horizonMinutes * 60_000;
-  const intervalMs = settings.refreshSeconds * 1_000 * (1 + Math.min(state.failures, 3));
+  const intervalSeconds = state.intervalSeconds ?? settings.refreshSeconds;
+  const intervalMs = intervalSeconds * 1_000 * (1 + Math.min(state.failures, 3));
   const lastRenewal = Math.max(state.lastRequestAt, state.lastWarmAt ?? 0);
   const due = lastRenewal + intervalMs;
   if (due - state.lastRequestAt > horizonMs) return { action: "stop", reason: `${settings.horizonMinutes}m horizon reached` };
@@ -510,6 +558,13 @@ export interface WarmTemplate {
   /** Prefix head this request belongs to (see `contextId`), for telemetry. */
   ctx?: string;
   /**
+   * Interval this context should be refreshed at, from the model's cache kind
+   * (`warmIntervalSeconds`). The engine keeps it with the template, because the
+   * schedule belongs to one context and a later request on another model must
+   * not inherit it.
+   */
+  intervalSeconds?: number;
+  /**
    * Signature of the Cloud credential this request went out with (see
    * credential-watch.ts). A replay sends `headers` verbatim, `authorization`
    * included, so a template captured before a mid-session /login would keep
@@ -534,7 +589,7 @@ export interface WarmStatus {
   nextWarmAt?: number;
   lastWarmAt?: number;
   lastResult?: WarmResult;
-  template?: { model: string; api: string; at: number; ctx?: string };
+  template?: { model: string; api: string; at: number; ctx?: string; intervalSeconds?: number };
   promptTokens: number;
   warms: number;
   hits: number;
@@ -611,6 +666,10 @@ export function createCacheWarmer(deps: CacheWarmerDeps): CacheWarmer {
 
   const state = (lastRequestAt: number): WarmState => ({
     lastRequestAt, lastWarmAt, promptTokens, inFlight, failures, blind,
+    // The interval belongs to the captured context, not to the settings object:
+    // one process can serve a model with a 5-minute block and another with a
+    // 12-minute one, and the schedule follows whichever request was last seen.
+    intervalSeconds: template?.intervalSeconds,
   });
 
   const clear = () => {
@@ -748,7 +807,10 @@ export function createCacheWarmer(deps: CacheWarmerDeps): CacheWarmer {
         nextWarmAt: timer === undefined ? undefined : nextWarmAt,
         lastWarmAt,
         lastResult,
-        template: template ? { model: template.model, api: template.api, at: template.at, ctx: template.ctx } : undefined,
+        template: template ? {
+          model: template.model, api: template.api, at: template.at, ctx: template.ctx,
+          intervalSeconds: template.intervalSeconds,
+        } : undefined,
         promptTokens,
         warms, hits, rewrites, blind, failures,
       };

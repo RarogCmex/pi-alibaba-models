@@ -152,7 +152,7 @@ if (process.env.MODE === "info") {
   const selects = [];
   const ctx = {
     signal: undefined,
-    model: { provider: "alibaba-cloud", id: "qwen3.7-plus", api: "openai-responses", contextWindow: 1048576 },
+    model: { provider: "alibaba-cloud", id: process.env.FIXTURE_MODEL || "qwen3.7-plus", api: "openai-responses", contextWindow: 1048576 },
     modelRegistry: {},
     reload: async () => {},
     ui: {
@@ -282,7 +282,10 @@ function runChild(agentDir: string, mode: string, env: Record<string, string> = 
 const FIXTURE_KEY = "sk-fake-cloud-key";
 const SWAPPED_KEY = "sk-second-cloud-key";
 
-function makeFixture(config: Record<string, unknown>): string {
+function makeFixture(
+  config: Record<string, unknown>,
+  extra?: { models?: Record<string, unknown>[]; catalog?: Record<string, unknown> },
+): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-alibaba-factory-"));
   const agentDir = path.join(root, "agent");
   fs.mkdirSync(agentDir, { recursive: true });
@@ -300,7 +303,9 @@ function makeFixture(config: Record<string, unknown>): string {
       fetchedAt: Date.now(),
       models: [
         { id: "qwen3.7-plus", name: "Qwen 3.7 Plus", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 65536 },
+        ...(extra?.models ?? []),
       ],
+      catalog: extra?.catalog,
     },
     cloudImages: {
       fetchedAt: Date.now(),
@@ -411,7 +416,7 @@ describe("credential watch: a /login mid-session", () => {
 
     // After it: the engine refuses to replay a template captured under the
     // replaced key, and says why in the one place a user looks.
-    assert.equal(out.settled, "Warming: extension (216s refresh, 240m horizon, ≥20,000 tokens) — idle (the Cloud credential changed)");
+    assert.equal(out.settled, "Warming: extension (216s explicit / 480s implicit refresh, 240m horizon, ≥20,000 tokens) — idle (the Cloud credential changed)");
 
     // The endpoint binding now belongs to the new key — the field that used to
     // keep the previous one until the next boot.
@@ -558,5 +563,37 @@ describe("/alibaba image subcommand (no codemode)", () => {
     // produce no notification at all.
     const out = JSON.parse(await runChild(dir, "command-bad", { CMD_ARGS: "frobnicate" }));
     assert.match(out.notified.map((n) => n.message).join(" "), /Unknown \/alibaba subcommand/);
+  });
+});
+
+// ── Per-family warm interval, through the real extension ────────────────
+// The engine is armed from the captured request, and the interval it uses
+// depends on which store the model's cache lives in — measured 2026-12-01:
+// an explicit session block dies between 4 and 6 minutes, an implicit one is
+// still hitting at 12. This drives the whole path (hook → template → schedule →
+// Status) instead of only the pure pieces.
+describe("warm interval follows the model's cache kind", () => {
+  const armedFor = async (modelId: string, extra: Parameters<typeof makeFixture>[1]) => {
+    const dir = makeFixture({}, extra);
+    const out = JSON.parse(await runChild(dir, "credswap", { KEY_FIRST: FIXTURE_KEY, KEY_SECOND: SWAPPED_KEY, FIXTURE_MODEL: modelId })) as { armed: string };
+    return out.armed ?? "";
+  };
+
+  it("arms an explicit-cache model on the 216 s default", async () => {
+    // No catalog rows in the fixture, so the family table answers: a caching
+    // family with an unknown store falls back to the short interval.
+    const line = await armedFor("qwen3.7-plus", undefined);
+    assert.match(line, /next warm in \d+s \(every 216s for qwen3\.7-plus\)/, line);
+  });
+
+  it("arms an implicit-cache model on the 480 s default", async () => {
+    // Same model id space, but the catalog row says implicit-only — which is
+    // what glm-5.3, kimi-k3 and deepseek-v4.x actually publish.
+    const catalog = {
+      "glm-5.3": { prices: { input: 12, output: 24, implicitRead: 1.2, explicitRead: 0, explicitWrite: 0, explicitCache: false } },
+    };
+    const models = [{ id: "glm-5.3", name: "GLM-5.3", reasoning: true, input: ["text"], cost: { input: 12, output: 24, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1048576, maxTokens: 131072 }];
+    const line = await armedFor("glm-5.3", { models, catalog });
+    assert.match(line, /next warm in \d+s \(every 480s for glm-5\.3\)/, line);
   });
 });

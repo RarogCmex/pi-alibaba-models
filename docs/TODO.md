@@ -387,9 +387,11 @@ Evidence: `docs/notes/2026-12-01-cache-ttl-small-contexts.md`.
   So implicit lifetime is reproducible to **12 minutes**, not to 25. An implicit-only family
   (`glm-5.3`, `kimi-k3`, `deepseek-v4.x`, MiniMax) could warm every ~450–600 s instead of 216 s — half
   to a third of the quota — and the engine already knows which store a model uses
-  (`modelCachesPrompt()`). Not implemented yet: the safe number is set by the reproducible bound, a
-  longer interval makes one late replay more expensive, and the change wants a before/after on real
-  telemetry (`arrived after expiry` must not rise).
+  (`modelCachesPrompt()`). **Implemented in 2.2.0**: `cloudCacheKind()` + `warmIntervalSeconds()`, 216 s
+  explicit / 480 s implicit, both configurable, the interval carried on the captured template. What is
+  still owed is the *runtime* check on this machine: after a week of real use, `arrived after expiry`
+  and `blind` in `/alibaba → Cache statistics` must not have risen for the implicit families — if they
+  did, 480 s is too long for that prompt size and the preset list already has the way down.
 - **A miss on the explicit path is a rewrite, not a blind replay — check the counter after any
   DashScope change.** The qwen4-max discovery (writes now in `input_tokens_details.cache_write_tokens`,
   `x_details` gone entirely for that model) is the second time this field has moved. Any future

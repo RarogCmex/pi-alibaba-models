@@ -184,7 +184,8 @@ the two engines never refresh the same block.
 | Setting | Default | Meaning |
 |---|---|---|
 | Engine | `extension` | `extension` = this warmer (own horizon, retries, no dollar gate); `pi` = pi's warmer, with our `cache_warming_decision` handler replacing its savings gate by the same latency rule; `off` = no warming |
-| Refresh interval | 216 s | Seconds between refreshes. The block lives 300 s, so the gap is your margin: 150 s → 150 s of slack, 270 s → 30 s |
+| Refresh interval — explicit | 216 s | Seconds between refreshes of a model whose catalog rows publish a **session-cache** pair (`qwen3.x`, `qwen4-max`, `glm-5.1`, `kimi-k2.x`). That block lives 300 s and a hit renews it, so the gap is your margin: 150 s → 150 s of slack, 270 s → 30 s |
+| Refresh interval — implicit | 480 s | Same, for a model with **implicit** caching only (`glm-5.3`, `kimi-k3`, `deepseek-v4.*`, MiniMax). Measured 2026-12-01: that store still hits at 12 minutes while the explicit one is gone at 6, so one interval for both either burns quota or expires the block. 480 s is the same 72 % of the lifetime the explicit path uses |
 | Horizon | 240 min | How long to keep warming after the last real request |
 | Minimum prompt | 20 000 tokens | Smaller prompts are fast even when cold; warming them only spends quota |
 | Telemetry | on | One JSON line per turn and per warm in `alibaba-cache.jsonl` |
@@ -193,8 +194,8 @@ The same page has **Warm now** (send a refresh immediately and print what the pr
 **Cache statistics** (hit rate, cached vs cold tokens, and how the refreshes ended: hits, rewrites
 that arrived after expiry, **blind** replays, failures). Rewrites mean the interval is too long for
 your prompt size; blind means the provider answered and reported neither a hit nor a creation, so
-nothing says the block was renewed. `/alibaba → Status` shows the engine state, the next refresh,
-and the current model's cache economics.
+nothing says the block was renewed. `/alibaba → Status` shows the engine state, the next refresh
+(and **which of the two intervals** the captured model is on), and the current model's cache economics.
 
 Failures back off (×2, ×3, ×4 on the interval) and end the run after four, because a warm that cannot
 get through is usually a rate limit and the next real request needs that quota. **Three blind

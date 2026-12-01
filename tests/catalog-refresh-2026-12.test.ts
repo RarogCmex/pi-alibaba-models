@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import {
   EXCLUDED_CHAT_IDS,
   buildCloudModels,
+  cloudCacheKind,
   inferContextWindow,
   inferOpenAIMaxTokens,
   isExcludedChatId,
@@ -34,6 +35,7 @@ import {
   pickImageModel,
 } from "../extensions/image.ts";
 import { parseCatalogPrices } from "../extensions/prices.ts";
+import { resolveWarmSettings } from "../extensions/cache-warm.ts";
 import { pickSidecarModel, responsesToolsAllowed } from "../extensions/sidecar.ts";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 
@@ -291,5 +293,59 @@ describe("sidecar — built-in tools on the Qwen 4 line", () => {
   it("picks a Qwen Flash/Plus over the flagship for a cheap search", () => {
     const picked = pickSidecarModel({ catalogIds: ["qwen4-max", "qwen3.8-flash"], action: "search" });
     assert.deepEqual(picked, { id: "qwen3.8-flash", transport: "responses" });
+  });
+});
+
+describe("cache kind — which store a model's prompt cache lives in", () => {
+  const catalogEntry = (prices: Record<string, unknown>) =>
+    new Map([["m", { prices } as never]]);
+
+  it("reads the price rows: explicit pair vs implicit-only vs none", () => {
+    // The kind decides the warm interval, and the two lifetimes differ
+    // (explicit: alive at 4 min, gone at 6; implicit: still hitting at 12).
+    const explicit = new Map([["m", { prices: {
+      input: 12, output: 48, implicitRead: 0, explicitRead: 1, explicitWrite: 15, explicitCache: true,
+    } } as never]]);
+    const implicit = new Map([["m", { prices: {
+      input: 12, output: 24, implicitRead: 1.2, explicitRead: 0, explicitWrite: 0, explicitCache: false,
+    } } as never]]);
+    const none = new Map([["m", { prices: {
+      input: 4, output: 16, implicitRead: 0, explicitRead: 0, explicitWrite: 0, explicitCache: false,
+    } } as never]]);
+    assert.equal(cloudCacheKind("m", explicit), "explicit");
+    assert.equal(cloudCacheKind("m", implicit), "implicit");
+    assert.equal(cloudCacheKind("m", none), "none");
+    assert.ok(catalogEntry({}));
+  });
+
+  it("collapses an unknown kind to the short interval instead of guessing", () => {
+    // No catalog rows (compatible-mode boot, login seed): the family table says
+    // whether the family caches at all, not which store — so the safe short
+    // interval wins, because over-warming costs quota and under-warming costs a
+    // full-price rewrite.
+    const empty = new Map();
+    assert.equal(cloudCacheKind("qwen3.8-max", empty), "explicit"); // family caches
+    assert.equal(cloudCacheKind("qwen3-30b-a3b", empty), "none"); // no cache documented
+    assert.equal(cloudCacheKind("glm-5.3", empty), "explicit"); // unknown store → short
+  });
+
+  it("declares the per-kind TTL on the card in mode pi", () => {
+    // pi's warmer schedules at 0.9 x ttl, so the declaration is the interval
+    // divided by 0.9: 216 s explicit → 240 s, 480 s implicit → 534 s.
+    const warm = { ...resolveWarmSettings({}), mode: "pi" as const };
+    const implicitCatalog = new Map([["glm-5.3", { prices: {
+      input: 12, output: 24, implicitRead: 1.2, explicitRead: 0, explicitWrite: 0, explicitCache: false,
+    } } as never]]);
+    const explicitCatalog = new Map([["qwen3.8-max", { prices: {
+      input: 12, output: 48, implicitRead: 0.5, explicitRead: 1, explicitWrite: 15, explicitCache: true,
+    } } as never]]);
+    const [implicitCard] = buildCloudModels([chat("glm-5.3")], {
+      domain: "dashscope.example", fmt: "openai-completions", warm, catalog: implicitCatalog,
+    });
+    const [explicitCard] = buildCloudModels([chat("qwen3.8-max")], {
+      domain: "dashscope.example", fmt: "openai-responses", warm, catalog: explicitCatalog,
+    });
+    assert.deepEqual(implicitCard.promptCache, { short: 534 });
+    assert.deepEqual(explicitCard.promptCache, { short: 240 });
   });
 });

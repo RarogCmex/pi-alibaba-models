@@ -13,6 +13,7 @@ import {
   DASHSCOPE_CACHE_TTL_SECONDS,
   declaredCacheTtlSeconds,
   DEFAULT_WARM_SETTINGS,
+  IMPLICIT_CACHE_TTL_SECONDS,
   isBlindWarm,
   MAX_BLIND_WARMS,
   parseCacheUsage,
@@ -20,6 +21,7 @@ import {
   readCacheLog,
   resolveWarmSettings,
   summarizeCacheLog,
+  warmIntervalSeconds,
   warmUrl,
   warmingDecisionOverride,
   type CacheLogRecord,
@@ -87,12 +89,31 @@ const DEEPSEEK_BLIND_ZERO = {
 };
 
 describe("resolveWarmSettings", () => {
-  it("defaults to warming, at 216 s, for 4 h, above 20k tokens", () => {
+  it("defaults to 216 s for an explicit block, 480 s for an implicit one, 4 h, above 20k", () => {
     assert.deepEqual(resolveWarmSettings({}), DEFAULT_WARM_SETTINGS);
     assert.deepEqual(resolveWarmSettings({}), {
-      mode: "extension", refreshSeconds: 216, horizonMinutes: 240, minPromptTokens: 20_000, telemetry: true,
+      mode: "extension",
+      refreshSeconds: 216,
+      // Measured 2026-12-01: the implicit store still hits at 12 minutes while an
+      // explicit block dies at 5, so one interval for both is wrong either way.
+      // 480 s keeps the same 72 % of the lifetime the explicit path uses.
+      implicitRefreshSeconds: 480,
+      horizonMinutes: 240,
+      minPromptTokens: 20_000,
+      telemetry: true,
     });
     assert.equal(DEFAULT_WARM_SETTINGS.refreshSeconds < DASHSCOPE_CACHE_TTL_SECONDS, true);
+    assert.equal(DEFAULT_WARM_SETTINGS.implicitRefreshSeconds < IMPLICIT_CACHE_TTL_SECONDS, true);
+  });
+
+  it("refuses an implicit interval at or past the measured lifetime", () => {
+    // The bound is 12 minutes: a refresh scheduled there pays a rewrite, not a
+    // read, so anything ≥ bound - 30 s falls back to the default instead.
+    assert.equal(resolveWarmSettings({ implicitRefreshSeconds: 690 }).implicitRefreshSeconds, 690);
+    assert.equal(resolveWarmSettings({ implicitRefreshSeconds: 700 }).implicitRefreshSeconds, 480);
+    assert.equal(resolveWarmSettings({ implicitRefreshSeconds: 900 }).implicitRefreshSeconds, 480);
+    // The explicit ceiling is untouched by this.
+    assert.equal(resolveWarmSettings({ refreshSeconds: 270 }).refreshSeconds, 270);
   });
 
   it("keeps every value inside its range and falls back on garbage", () => {
@@ -114,6 +135,24 @@ describe("resolveWarmSettings", () => {
   });
 });
 
+describe("warmIntervalSeconds", () => {
+  const settings = DEFAULT_WARM_SETTINGS;
+
+  it("gives an implicit family the long interval and everything else the short one", () => {
+    // 216 s for the 5-minute explicit block; 480 s for the implicit store that
+    // was still hitting at 12 minutes (2026-12-01). `none` never reaches the
+    // engine — such a model is not warmed at all — and an unknown kind is
+    // collapsed to `explicit` by the caller, so the safe value is what a guess
+    // gets.
+    assert.equal(warmIntervalSeconds("explicit", settings), 216);
+    assert.equal(warmIntervalSeconds("implicit", settings), 480);
+    assert.equal(warmIntervalSeconds("none", settings), 216);
+    // A user who sets both to the same value gets exactly the old behaviour.
+    const same = { ...settings, implicitRefreshSeconds: 216 };
+    assert.equal(warmIntervalSeconds("implicit", same), 216);
+  });
+});
+
 describe("declaredCacheTtlSeconds", () => {
   it("inverts pi's 0.9·ttl refresh schedule", () => {
     assert.equal(declaredCacheTtlSeconds(270), 300);
@@ -127,6 +166,20 @@ describe("planWarm", () => {
   const settings: WarmSettings = { ...DEFAULT_WARM_SETTINGS, minPromptTokens: 20_000 };
   const T0 = 1_800_000_000_000;
   const base: WarmState = { lastRequestAt: T0, promptTokens: 150_000, inFlight: false, failures: 0, blind: 0 };
+
+  it("follows the captured context's interval, not one global value", () => {
+    // The engine stores the interval with the template, so a context on an
+    // implicit-cache family (480 s) keeps its own schedule even though the
+    // explicit default is 216 s — no setting is rewritten to switch models.
+    const implicit: WarmState = { ...base, intervalSeconds: 480 };
+    assert.deepEqual(planWarm(implicit, settings, T0 + 216_000), { action: "wait", delayMs: 264_000 });
+    assert.deepEqual(planWarm(implicit, settings, T0 + 480_000), { action: "warm" });
+    // Backoff still multiplies on top of the per-context interval.
+    const failing: WarmState = { ...implicit, failures: 2 };
+    assert.deepEqual(planWarm(failing, settings, T0 + 480_000), { action: "wait", delayMs: 480_000 * 2 });
+    // No interval on the state means the settings default, unchanged.
+    assert.deepEqual(planWarm(base, settings, T0 + 216_000), { action: "warm" });
+  });
 
   it("waits until the refresh is due, measured from the last renewal", () => {
     assert.deepEqual(planWarm(base, settings, T0 + 10_000), { action: "wait", delayMs: 206_000 });

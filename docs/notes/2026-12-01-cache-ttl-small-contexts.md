@@ -114,17 +114,23 @@ non-determinism the October investigation hit — a miss has more than one cause
 Any interval chosen for an implicit family must therefore sit under 12 minutes,
 not under the observed maximum.
 
-**What this changes:** nothing yet — the warm engine keeps one 216 s interval for
-every family, because the interval is bounded by the *explicit* lifetime and the
-engine cannot know which store a given model uses without reading catalog rows
-(which it already does for `modelCachesPrompt()`). The measurement makes the
-follow-up mechanical: an implicit-only family (`glm-5.3`, `kimi-k3`,
-`deepseek-v4.x`, MiniMax) could warm every ~450–600 s instead of 216 s — half to
-a third of the quota for a guarantee that is reproducible to 12 minutes. It is
-recorded in `docs/TODO.md` rather than implemented, because the 25-minute
-disagreement says the safe number is set by the *reproducible* bound, not the
-observed maximum, and because a longer interval makes one late replay more
-expensive.
+**What this changed (2.2.0):** warming is now split by store. `cloudCacheKind()`
+reads the kind from the same price rows the cards are priced from — explicit
+pair → `explicit`, `input_token_cache` alone → `implicit`, no cache rows → not
+warmed — and `warmIntervalSeconds()` gives the first 216 s and the second 480 s.
+The interval is stored with the captured template (`WarmTemplate.intervalSeconds`)
+and read back through `WarmState`, so one process serving two models keeps each
+schedule, and the failure backoff still multiplies on top. An unknown store (a
+boot served from the compatible-mode listing, the login seed) collapses to
+`explicit`: over-warming costs quota, under-warming costs a full-price rewrite.
+
+480 s is 72 % of the reproducible 720 s bound — the same ratio the explicit path
+uses (216 of 300) — and `resolveWarmSettings` rejects anything at or past
+`720 − 30` instead of clamping, so a typo cannot schedule a refresh on the
+boundary. The 25-minute disagreement is why the number is set by the reproducible
+bound and not by the observed maximum: an interval chosen from one hit at 25
+minutes would pay a full-price rewrite on every run that behaved like the other
+sample.
 
 ## Cost
 
