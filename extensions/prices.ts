@@ -152,7 +152,16 @@ export function parseCatalogPrices(
     out !== undefined && rowValue(range, ["thinking_output_token"]) === out && rowValue(range, ["output_token"]) !== out;
   const implicitRead = rowValue(range, ["input_token_cache", "thinking_input_token_cache"]) ?? 0;
   const explicitRead = rowValue(range, ["input_token_cache_read", "thinking_input_token_cache_read"]) ?? 0;
-  const explicitWrite = rowValue(range, ["input_token_cache_creation_5m", "thinking_input_token_cache_creation_5m"]) ?? 0;
+  // Two creation rows exist in the catalog: the 5-minute block this extension
+  // warms, and a 1-hour block a few models publish (`qwen4-max`,
+  // `kimi-k3.1-pro`, added to the catalogue after the 2026-10 pass). pi cannot
+  // ask for a TTL, so the 5 m row is the one a Cloud request really pays; the
+  // 1 h row is only a fallback for a model that publishes nothing shorter, which
+  // is more honest than declaring `cacheWrite: 0` next to a cache-read price.
+  const explicitWrite =
+    rowValue(range, ["input_token_cache_creation_5m", "thinking_input_token_cache_creation_5m"])
+    ?? rowValue(range, ["input_token_cache_creation_1h", "thinking_input_token_cache_creation_1h"])
+    ?? 0;
   return {
     input: rowValue(range, ["input_token", "thinking_input_token"]) ?? 0,
     output: out ?? 0,

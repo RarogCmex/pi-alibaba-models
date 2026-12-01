@@ -43,6 +43,11 @@ export function isQwenChatId(id: string): boolean {
 /** Models that may take Responses built-in tools (Qwen line only). */
 export function responsesToolsAllowed(id: string): boolean {
   if (!isQwenChatId(id)) return false;
+  // `qwen4-max` is the flagship Responses target (built-in web search, extractor
+  // and interpreter are documented for it), so it must not fall through the
+  // `qwen3` narrowing; `qwen3.8-27b` / `-2.4t-a95b` are live rows of the same
+  // generation. Recorded 2026-12-01.
+  if (/^qwen4\b/i.test(id) || /^qwen3\.8-(2\.4t|27b)/i.test(id)) return true;
   return /qwen3(\.|-max)|qwen-plus|qwen-flash/i.test(id);
 }
 
@@ -81,6 +86,7 @@ const LIGHT_PREF = [
   "qwen3.8-max",
   "qwen3.7-max",
   "qwen3-max",
+  "qwen4-max",
 ];
 
 const RESEARCH_PREF = [
@@ -92,6 +98,8 @@ const RESEARCH_PREF = [
   "qwen3.7-max",
   "qwen-flash",
   "qwen3-max",
+  // Flagship last: research is the one action where it earns the bill.
+  "qwen4-max",
 ];
 
 function firstInCatalog(pref: string[], catalog: Set<string>, allowed: (id: string) => boolean): string | undefined {

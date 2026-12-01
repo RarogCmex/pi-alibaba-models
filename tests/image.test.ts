@@ -240,10 +240,16 @@ describe("tool parameter mapping", () => {
     assert.equal(pickImageModel({ catalogIds: [] }), DEFAULT_IMAGE_MODEL);
   });
 
-  it("prefers the documented qwen-image-plus fallback over a bigger qwen-image family id", () => {
-    // The tool schema and README promise qwen-image-plus; the curated order
-    // starts with qwen-image-3.0-pro, so the fallback must be explicit.
-    assert.equal(pickImageModel({ catalogIds: ["qwen-image-3.0-pro", "qwen-image-plus"] }), "qwen-image-plus");
+  it("falls back to the documented qwen-image-3.0-pro, not the retired qwen-image-plus", () => {
+    // Alibaba's image page recommends `qwen-image-3.0-pro` (2026-12-01), and the
+    // Beijing IG listing no longer carries `qwen-image-plus` at all — so the
+    // explicit fallback has to name the current flagship. A configured default
+    // still wins over it, and a live `qwen-image-plus` (other regions) is still
+    // honoured when it is what the account's own listing contains.
+    assert.equal(DEFAULT_IMAGE_MODEL, "qwen-image-3.0-pro");
+    assert.equal(pickImageModel({ catalogIds: ["qwen-image-3.0-pro", "qwen-image-2.1-pro"] }), "qwen-image-3.0-pro");
+    assert.equal(pickImageModel({ catalogIds: ["qwen-image-2.1-pro"] }), "qwen-image-2.1-pro");
+    assert.equal(pickImageModel({ defaultModel: "qwen-image-plus", catalogIds: ["qwen-image-3.0-pro"] }), "qwen-image-plus");
   });
 
   it("names the models that accept reference images", () => {

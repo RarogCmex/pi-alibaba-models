@@ -336,3 +336,34 @@ the release breaks this extension. The items below are what 1.4.0 adds that we d
   generated Models Configuration reference (`ModelsJsonSchemas`) are all host-side surfaces this
   extension never touches. The `MiniMax/MiniMax-M3.1-Flash` in our own listing is the DashScope
   catalog's, not pi's — a coincidence of naming, not a shared source.
+
+## Open items from the 2026-12-01 catalogue refresh
+
+Evidence: `docs/notes/2026-12-01-live-catalog-inventory.md`.
+
+- **Input caps for the six new ids are derived, not measured.** `qwen4-max`, `qwen3.8-27b`,
+  `kimi-k3.1-pro`, `glm-5.2`, `deepseek-v4-pro` and `MiniMax/MiniMax-M3.1-Flash` take the
+  `min(ctx, max_input, reasoning_max_input)` fallback. For `qwen4-max` that is exact by construction
+  (983 616 is also what Alibaba documents "while thinking"), but the others are estimates that
+  `/alibaba → Status` labels `derived`. Re-measuring needs the oversized-prompt probe, which on this
+  deployment took minutes per 1 M-context model for a ~4.8 MB upload; run it in the background next
+  time, one model at a time, and record the wall time as part of the cost.
+- **More reference images than the tool accepts.** `qwen-image-2.1*` takes up to 10 references and
+  `wan2.7-image-pro` up to 9, while `alibaba_image`/`/alibaba image` cap at 3. Raising it means
+  a per-model limit in the schema (`maxItems` is not conditional) plus a validation split between
+  "editor needs N" and "model accepts M", so it is a contract change rather than a catalogue fix.
+  Worth doing only if someone actually hits the cap.
+- **Vendor-namespaced ids cannot be gated.** They are listed, they 400 with "The product is not
+  activated" until enabled per model in the console, and `GET /api/v1/models/permissions` returns
+  `total: 0` on this key — so the authorized-only filter has nothing to intersect and the picker
+  shows them. The error now explains itself. If a per-account activation listing ever appears, that
+  filter is where it belongs.
+- **`MiniMax-M2.5` `medium` is hidden as a workaround.** DashScope maps it to a thinking budget equal
+  to the model's 32 768-token ceiling and then rejects the request. Hiding the level works, but if
+  Alibaba fixes the mapping the level should come back — a candidate for the "Cap drift" watch item
+  above, with the probe in this note's Method table as the check.
+- **Three ids do not enforce `max_tokens` at all** (`qwen4-max` at 262 144, `kimi-k3.1-pro` at
+  1 048 576, `deepseek-v4-pro` at 393 216 accept ceiling + 1). Their cards therefore rest on the
+  catalogue row alone. Not a problem — nothing was rejected — but it means the usual "measured
+  ceiling" claim does not hold for them, and a future catalogue typo there would not be caught by a
+  probe that expects a 400.

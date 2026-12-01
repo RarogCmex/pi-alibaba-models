@@ -21,7 +21,7 @@ import {
   type ToolResult,
   type ToolUpdate,
 } from "./tool-presentation.ts";
-import { classifyStreamError, rewriteFromStreamError, type StreamErrorClass } from "./stream-errors.ts";
+import { classifyStreamError, rewriteFromStreamError, rewriteNotActivatedMessage, type StreamErrorClass } from "./stream-errors.ts";
 import {
   convertCost,
   DEFAULT_CNY_PER_USD,
@@ -421,8 +421,14 @@ interface PlanModelDef {
 // window, reasoning, and vision are inferred from the id. Both the Plan
 // and Cloud code paths route through these helpers so they never drift
 // apart. Context windows are corrected here as new models ship.
+/**
+ * Image input. `qwen4-max` is the flagship multimodal id (text + image + video in,
+ * text out — catalog `capabilities` carries `VU` and `request_modality` names
+ * `Image`/`Video`), so the compatible-mode fallback — which carries no
+ * modalities at all — classifies it correctly too. Recorded 2026-12-01.
+ */
 export const isVisionModel = (id: string): boolean =>
-  /vl|vision/i.test(id) || /^qwen3\.\d+-plus\b/i.test(id) || /^qwen3\.8\b/i.test(id) || /kimi/i.test(id);
+  /vl|vision/i.test(id) || /^qwen4\b/i.test(id) || /^qwen3\.\d+-plus\b/i.test(id) || /^qwen3\.8\b/i.test(id) || /kimi/i.test(id);
 
 // Whether a model accepts thinking controls at all. Named families answer
 // through their capability row (the single source of truth); exotic ids fall
@@ -445,9 +451,14 @@ export const isReasoningModel = (id: string): boolean =>
 // Infer context window (tokens) from model id. Sources:
 // https://www.alibabacloud.com/help/en/model-studio/models
 // https://www.alibabacloud.com/help/en/model-studio/glm
-const inferContextWindow = (id: string, overrides?: Record<string, number>): number => {
+export const inferContextWindow = (id: string, overrides?: Record<string, number>): number => {
   const o = overrides?.[id] ?? overrides?.["*"];
   if (typeof o === "number" && o > 0) return o;
+
+  // Qwen 4 generation: 1M across the line (measured window for `qwen4-max` is
+  // 1 000 000 with 983 616 of it usable while thinking, per Alibaba's model page,
+  // 2026-12-01).
+  if (/^qwen4\b/i.test(id)) return 1048576;
 
   // Third-party models
   if (/^glm-?5\.2\b/i.test(id)) return 1048576;
@@ -495,6 +506,11 @@ export const inferAnthropicMaxTokens = (id: string, catalogMax?: number): number
 // those APIs do not share max_tokens between thinking and the answer the way
 // Anthropic-compat does. Do not use these on the Anthropic path.
 export const inferOpenAIMaxTokens = (id: string): number => {
+  // `max_completion_tokens` is 262 144 with thinking and 131 072 without it; a
+  // card cannot express "unless the level is off", so the always-legal ceiling
+  // is declared here (the catalog's own reasoning_max_output_tokens wins when
+  // a row exists — see resolveOutputCap).
+  if (/^qwen4\b/i.test(id)) return 131072;
   if (/^kimi-k?3/i.test(id)) return 1048576;
   if (/^deepseek-?v4/i.test(id)) return 384000;
   if (/^qwen3\.\d+-max\b/i.test(id)) return 131072;
@@ -606,9 +622,21 @@ const L_ALWAYS_ON = levels({ minimal: "minimal", low: "low", medium: "medium", h
 const L_DEEPSEEK_V4 = levels({ high: "high", max: "max" });
 const L_DEEPSEEK_V41 = levels({ off: "none", low: "low", high: "high", max: "max" });
 const L_GLM53 = levels({ low: "low", high: "high", max: "max" });
-const L_MINIMAX25 = levels({ low: "low", medium: "medium", high: "high", xhigh: "xhigh" });
+// MiniMax-M2.5 accepts `low`, `high` and `xhigh` but 400s on `medium`, which
+// DashScope maps to a thinking budget equal to the model's whole 32 768-token
+// ceiling: `max_completion_tokens [32768] must be greater than thinking_budget
+// [32768]` (measured 2026-12-01 on the Beijing workspace domain; the other
+// three levels answer 200 on the same payload, and `qwen-plus` / `qwen-flash`
+// at the same ceiling are unaffected, so it is MiniMax's own mapping).
+// `medium` is hidden and pi's upward clamp routes a request for it to `high`.
+const L_MINIMAX25 = levels({ low: "low", high: "high", xhigh: "xhigh" });
 const L_MEDIUM_CEILING = levels({ off: "none", minimal: "minimal", low: "low", medium: "medium" });
 const L_NONE_ONLY = levels({ off: "none" });
+// Qwen4-Max documents three distinct tiers — `low`, `high`, `xhigh` — and the
+// coercions minimal→low, medium/high→high, max→xhigh, with `none` switching
+// thinking off. Hiding the coerced levels routes pi's own clamp onto exactly the
+// documented value instead of sending a literal the endpoint must translate.
+const L_QWEN4 = levels({ off: "none", low: "low", high: "high", xhigh: "xhigh" });
 
 // Responses accepts the same effort subset as Completions per family (the
 // docs point back to the Chat Completions table), with `off` expressible as
@@ -636,6 +664,22 @@ interface FamilyCaps {
 // One row per family — the single place a new family or snapshot touches.
 // Order matters: the first match wins, most specific id first.
 const FAMILIES: Array<[RegExp, FamilyCaps]> = [
+  // ── Vendor-namespaced ids (third-party direct supply) ───────────────
+  // `kimi/…`, `ZHIPU/…`, `MiniMax/…`, `vanchin/…`, `siliconflow/…`, `stepfun/…`,
+  // `xiaomi/…`, `Xing/…`, `antdigital/…`, `unisound/…` are the vendor's own
+  // deployments, and their thinking controls are the vendor's, not DashScope's:
+  // `MiniMax/MiniMax-M3.1-Flash` answers 400 to `reasoning_effort: "none"`,
+  // `MiniMax/MiniMax-M3` rejects `reasoning_effort` outright and switches
+  // through `thinking`, `ZHIPU/GLM-5.3*` accepts only low/high/max and cannot
+  // be switched off. Sending pi's level to any of them is a guess that fails as
+  // a 400, so no control is declared (the rule this table already follows for
+  // kimi: an unmeasured id gets no thinking control at all) and the cards stay
+  // on Chat Completions, which is the only surface every one of them serves.
+  // The `deepseek`/`glm`/`minimax` substrings in REASONING_HEURISTIC used to
+  // make these reasoning by accident. Catalogued 2026-12-01 against the live
+  // Beijing TG listing (110 rows, 12 namespaced).
+  [/^(kimi|zhipu|minimax|vanchin|siliconflow|stepfun|xiaomi|xing|antdigital|unisound)\//i, { reasoning: false, completions: L_ALL, cache: true }],
+  [/^qwen4\b/i, { reasoning: true, completions: L_QWEN4, responsesCapable: true, cache: true }],
   [/^qwen3\.8-2\.4t/i, { reasoning: true, completions: L_ALWAYS_ON, responsesCapable: true, cache: true }],
   [/^qwen3\.7-max-(preview|\d{4}-\d{2}-\d{2})/i, { reasoning: true, completions: L_ALWAYS_ON, responsesCapable: true, cache: true }],
   [/^qwen3\.8/i, { reasoning: true, completions: L_ALL, responsesCapable: true, cache: true }],
@@ -768,6 +812,40 @@ function inferPlanDef(id: string, overrides?: Record<string, number>): PlanModel
 }
 
 // Primary source: the Plan endpoint's own /compatible-mode/v1/models.
+/**
+ * Ids the listings carry but a coding agent must not offer. These are
+ * task-specific models — intent classification, dialogue analysis, a "decision
+ * model", GUI automation, deep-search planning — whose catalogue rows price
+ * input and publish no output row at all, so registering them would advertise
+ * free output and put a non-chat model in the picker. Listed by exact id on
+ * purpose: the doctrine this catalogue follows is "known = registered ∪
+ * deliberately excluded", so an id decided against here cannot come back
+ * through a pattern that happens not to match it. Re-read against the live
+ * Beijing listing on 2026-12-01 (110 TG rows, 8 exclusions).
+ */
+export const EXCLUDED_CHAT_IDS: ReadonlySet<string> = new Set([
+  "decision-model",
+  "decision-model-preview",
+  "tongyi-intent-detect-v3",
+  "tongyi-xiaomi-analysis-flash",
+  "tongyi-xiaomi-analysis-pro",
+  "gui-plus",
+  "gui-plus-2026-02-26",
+  "qwen-deep-search-planning",
+]);
+
+/**
+ * Non-chat modalities by id pattern, shared by every listing parser. `ocr`,
+ * `speech` and `s2s` were added on 2026-12-01: the live listing carries
+ * `qwen3.5-ocr`, `MiniMax/speech-2.8-*` and `qwen3-s2s-flash-realtime`, none of
+ * which is a chat model, and none of them matched the old pattern.
+ */
+export const NON_CHAT_ID =
+  /(image|audio|video|tts|asr|embed|vector|rerank|wan|omni|livetranslate|realtime|3d|face|ocr|speech|s2s)/i;
+
+/** True when a listed id must not become a chat card. */
+export const isExcludedChatId = (id: string): boolean => NON_CHAT_ID.test(id) || EXCLUDED_CHAT_IDS.has(id);
+
 async function fetchPlanModelsFromAPI(credentials?: { access?: string; refresh?: string }): Promise<PlanModelDef[]> {
   const key = credentials?.access;
   if (!key) return [];
@@ -783,10 +861,9 @@ async function fetchPlanModelsFromAPI(credentials?: { access?: string; refresh?:
     const json = (await res.json()) as { data?: { id: string }[] };
     if (!json.data?.length) throw new Error("No models in response");
     // Filter out image/audio/etc — only keep chat-capable models.
-    const exclude = /(image|audio|video|tts|asr|embed|vector|rerank|wan|omni|livetranslate|realtime)/i;
     const overrides = loadConfig().contextWindowOverrides;
     return json.data
-      .filter((m) => !exclude.test(m.id))
+      .filter((m) => !isExcludedChatId(m.id))
       .map((m) => inferPlanDef(m.id, overrides));
   } finally { clearTimeout(t); }
 }
@@ -946,7 +1023,6 @@ async function fetchCloudModelsV1(domain: string, apiKey: string): Promise<ChatM
   const t = setTimeout(() => ctrl.abort(), 8000);
   try {
     const models: ChatModelConfig[] = [];
-    const exclude = /(image|audio|video|tts|asr|embed|vector|rerank|wan|omni|livetranslate|realtime|3d|face)/i;
     const cfg = loadConfig();
     for (let page = 1; page <= 5; page++) {
       const params = new URLSearchParams({ capabilities: "TG", page_no: String(page), page_size: "100" });
@@ -960,7 +1036,7 @@ async function fetchCloudModelsV1(domain: string, apiKey: string): Promise<ChatM
       if (!output?.models?.length) break;
       const overrides = cfg.contextWindowOverrides;
       for (const m of output.models) {
-        if (!m.model || exclude.test(m.model)) continue;
+        if (!m.model || isExcludedChatId(m.model)) continue;
         const caps = m.capabilities ?? [];
         const reqMod = m.inference_metadata?.request_modality ?? [];
         const ctx = m.model_info?.context_window;
@@ -1012,10 +1088,9 @@ async function fetchCloudModelsCompat(domain: string, apiKey: string): Promise<C
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = (await res.json()) as { data?: { id: string; name?: string }[] };
     if (!json.data?.length) throw new Error("No models");
-    const exclude = /(image|audio|video|tts|asr|embed|vector|rerank|wan|omni|livetranslate|realtime)/i;
     const overrides = loadConfig().contextWindowOverrides;
     return json.data
-      .filter((m) => !exclude.test(m.id))
+      .filter((m) => !isExcludedChatId(m.id))
       .map((m) => {
         const isVision = isVisionModel(m.id);
         const isReasoning = isReasoningModel(m.id);
@@ -2863,6 +2938,10 @@ export default async function (pi: ExtensionAPI) {
     const rewritten =
       rewriteDashScopeRateLimitErrorMessage(errorMessage) ??
       rewriteDashScopeBackendOverflowMessage(errorMessage) ??
+      // A third-party model the account has not activated answers 400 with the
+      // same envelope as a malformed request; say which one it is. Always
+      // terminal, so it stays out of the retry markers above.
+      rewriteNotActivatedMessage(errorMessage) ??
       rewriteFromStreamError(errorMessage, cls);
     if (!rewritten) return;
     return { message: { ...message, errorMessage: rewritten } };

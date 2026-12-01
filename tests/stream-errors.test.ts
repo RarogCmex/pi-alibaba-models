@@ -4,8 +4,39 @@ import {
   classifyStreamError,
   isStreamErrorEvent,
   rewriteFromStreamError,
+  rewriteNotActivatedMessage,
   streamErrorPrefix,
 } from "../extensions/stream-errors.ts";
+
+describe("rewriteNotActivatedMessage — entitlement, not a bad request", () => {
+  // Measured 2026-12-01: every vendor-namespaced id answered this 400 on the
+  // Beijing workspace domain while the same vendor's directly supplied id
+  // answered 200 on the identical key.
+  const raw =
+    '400: {"message":"The product is not activated, please confirm that you have activated products ' +
+    'and try again after activation.","type":"invalid_request_error","code":"invalid_parameter_error"}';
+
+  it("appends what to do about it, and keeps the vendor's text and code intact", () => {
+    const out = rewriteNotActivatedMessage(raw);
+    assert.ok(out);
+    assert.ok(out.startsWith(raw));
+    assert.match(out, /not activated on your account/);
+    assert.match(out, /Model Plaza/);
+  });
+
+  it("is idempotent", () => {
+    const once = rewriteNotActivatedMessage(raw)!;
+    assert.equal(rewriteNotActivatedMessage(once), undefined);
+  });
+
+  it("leaves every other error alone", () => {
+    assert.equal(rewriteNotActivatedMessage("400: Range of input length should be [1, 983616]"), undefined);
+    assert.equal(rewriteNotActivatedMessage(""), undefined);
+    // A retryable marker must never be added: this failure is terminal.
+    const out = rewriteNotActivatedMessage(raw) ?? "";
+    assert.doesNotMatch(out.slice(raw.length), /429|server_error|too many requests|rate.?limit/i);
+  });
+});
 
 describe("classifyStreamError — structure, not wording", () => {
   it("classifies an explicit HTTP 429 marker", () => {

@@ -48,26 +48,51 @@ export const IMAGE_ENDPOINT = "/api/v1/services/aigc/multimodal-generation";
 export const IMAGE_RECOMMENDED_MARKER = " (recommended)";
 
 /** Fallback when no image model is configured and none was requested. */
-export const DEFAULT_IMAGE_MODEL = "qwen-image-plus";
+export const DEFAULT_IMAGE_MODEL = "qwen-image-3.0-pro";
 
 // Curated allow-list. Only prompt-driven generators and editors are
-// registered; vertical products (virtual try-on, face chains, word art) and
-// third-party ids never are. A model on both lists can generate and edit.
+// registered; vertical products (virtual try-on, face chains, word art,
+// background removal, instance segmentation) and third-party ids never are. A
+// model on both lists can generate and edit.
+//
+// Re-read from the live Beijing listing on 2026-12-01 (`capabilities=IG`, 44
+// rows). That pass added the Qwen-Image 2.1 pair and the Wan 2.7/2.6 edit
+// models, and retired `qwen-image`, `qwen-image-plus`, `qwen-image-max` and the
+// `qwen-image-edit-*` three — they no longer appear in the Beijing catalogue,
+// and `qwen-image-3.0-pro` is what Alibaba's own image page recommends now.
+// The retired ids stay in the list on purpose: another region or an older
+// account may still serve them, and the curated filter only keeps what the
+// account's own listing contains, so keeping them is additive and costs
+// nothing.
 const TEXT_TO_IMAGE_IDS = [
   "qwen-image-3.0-pro",
   "qwen-image-3.0",
-  "qwen-image-max",
-  "qwen-image-plus",
-  "qwen-image",
+  "qwen-image-2.1-pro",
+  "qwen-image-2.1-turbo",
+  "qwen-image-2.0-pro",
   "qwen-image-2.0",
   "z-image-turbo",
   "wan2.7-image-pro",
+  "wan2.7-image",
+  "wan2.6-image",
   "wan2.6-t2i",
+  // Retired in Beijing (2026-12-01), kept for regions that still serve them.
+  "qwen-image-max",
+  "qwen-image-plus",
+  "qwen-image",
 ] as const;
 
 const IMAGE_EDIT_IDS = [
   "qwen-image-3.0-pro",
   "qwen-image-3.0",
+  "qwen-image-2.1-pro",
+  "qwen-image-2.1-turbo",
+  "qwen-image-2.0-pro",
+  "qwen-image-2.0",
+  "wan2.7-image-pro",
+  "wan2.7-image",
+  "wan2.6-image",
+  // Retired in Beijing, kept for regions that still serve them.
   "qwen-image-edit-max",
   "qwen-image-edit-plus",
   "qwen-image-edit",
@@ -504,9 +529,10 @@ export const ALIBABA_IMAGE_PARAMETERS = {
     model: {
       type: "string" as const,
       description:
-        "DashScope image model id (default: the configured image model, else qwen-image-plus). " +
-        "Only qwen-image-edit-* requires 1–3 reference images; every other model generates from " +
-        "text and may take references (qwen-image-3.0* does both).",
+        "DashScope image model id (default: the configured image model, else qwen-image-3.0-pro). " +
+        "Generators take text; editors and hybrids (qwen-image-3.0*, qwen-image-2.1*, wan2.7-image*, " +
+        "wan2.6-image) also take reference images. Only the retired qwen-image-edit-* family still " +
+        "requires references.",
     },
     task: {
       type: "string" as const,

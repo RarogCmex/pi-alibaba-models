@@ -91,6 +91,31 @@ export function classifyStreamError(data: unknown): StreamErrorClass | undefined
   return undefined;
 }
 
+/**
+ * "The product is not activated" — a Model Studio entitlement answer, not a bad
+ * request. Measured on the Beijing workspace domain on 2026-12-01: every
+ * vendor-namespaced id (`ZHIPU/GLM-5.3`, `MiniMax/MiniMax-M3.1-Flash`, …) answered
+ * `400 {"message":"The product is not activated, please confirm that you have
+ * activated products…"}` while the same vendor's DashScope-supplied id
+ * (`glm-5.3`, `kimi-k3.1-pro`, `deepseek-v4-pro`) answered 200 on the identical
+ * key. Third-party models are activated per model in the console, so the catalog
+ * lists an id the account cannot call yet — permanent, and worth saying out loud.
+ */
+const NOT_ACTIVATED = /product is not activated|product not activated|产品未开通|服务未开通/i;
+
+/** Prefix the vendor's entitlement answer with what to do about it. Idempotent. */
+export function rewriteNotActivatedMessage(errorMessage: string): string | undefined {
+  if (!errorMessage || !NOT_ACTIVATED.test(errorMessage)) return undefined;
+  if (/not activated on your account/i.test(errorMessage)) return undefined;
+  return (
+    errorMessage +
+    " — this model is not activated on your account. Model Studio enables third-party " +
+    "(vendor-namespaced, e.g. ZHIPU/…, MiniMax/…) models per model: activate it under " +
+    "Model Plaza in the console, or use the directly supplied id (glm-5.3, kimi-k3.1-pro, " +
+    "deepseek-v4-pro) meanwhile."
+  );
+}
+
 /** The retryable marker pi's classifier recognizes. */
 export function streamErrorPrefix(cls: StreamErrorClass): string {
   return cls === "rate_limit" ? "429 " : "server_error ";
