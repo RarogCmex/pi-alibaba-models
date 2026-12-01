@@ -1,0 +1,121 @@
+# Prompt-cache TTL on small contexts, and the write counter that moved (2026-12-01)
+
+Two questions answered in one pass, both cheap because the prefix is ~4–5k
+tokens: the October investigation into a blind 376k-token context cost real
+money, and nothing about *lifetime* needs a big context — only *saturation*
+does.
+
+## 1. A cache write is now reported where pi-ai looks, and qwen4-max only there
+
+Captured from the Beijing workspace domain on 2026-12-01.
+
+`qwen4-max`, Responses shape, first request (`x-dashscope-session-cache: enable`):
+
+```json
+"usage": {
+  "input_tokens": 2364,
+  "output_tokens": 12,
+  "input_tokens_details": {
+    "cached_tokens": 0,
+    "cache_write_tokens": 2358,
+    "cache_write_tokens_details": { "ttl_5m_tokens": 2358, "ttl_1h_tokens": 0 }
+  }
+}
+```
+
+Same model, identical prefix, second request:
+
+```json
+"input_tokens_details": {
+  "cached_tokens": 2358, "cache_write_tokens": 0,
+  "cache_write_tokens_details": { "ttl_5m_tokens": 0, "ttl_1h_tokens": 0 }
+}
+```
+
+Three things follow.
+
+- **The counter moved.** Since 2.1.0 this extension has read cache writes from
+  `usage.x_details[].prompt_tokens_details.cache_creation_input_tokens`, and the
+  code comments said pi-ai's field (`input_tokens_details.cache_write_tokens`)
+  was one "DashScope never sends". For `qwen4-max` that is no longer true — and
+  `qwen4-max` sends **no `x_details` at all**, so the extension's own parser
+  returned `creation: undefined` for every turn. `qwen3.x` sends **both**
+  (nested legacy counters plus the new top-level pair, identical numbers), so the
+  nested read keeps working there; `parseCacheUsage()` now falls back to the
+  top-level counter and therefore covers both generations.
+- **It mattered for the warm engine, not for the price.** `isBlindWarm()` calls a
+  replay blind when nothing says the block is alive — no creation tokens and a
+  hit under 5 % of the prompt. A `qwen4-max` context that expired and was
+  rewritten reported 0 creation, i.e. *blind*; three in a row end warming for
+  that context. So a perfectly warmable flagship context could have been
+  abandoned after three ordinary rewrites. Verified after the fix, against a real
+  response: cold `{"input":3564,"cached":0,"creation":3558}`, warm
+  `{"input":3564,"cached":3558,"creation":0}`.
+- **The 1-hour tier is never used.** `qwen4-max` is the only family publishing an
+  `input_token_cache_creation_1h` price row, and `ttl_1h_tokens` was `0` on every
+  request of this pass: a 1-hour block needs an explicit `prompt_cache_options`
+  opt-in that this extension never sends. The 5-minute row is the one that bills,
+  which is what the price table already declared. `parseCacheUsage()` now carries
+  the split as `creation1h` and names the tier (`cacheType: "ephemeral-1h"`) if it
+  ever appears, so the field is read rather than decorative.
+
+The `openai-completions` shape is unchanged and still reports no write counter at
+all — for `glm-5.3`, `kimi-k2.6` and `deepseek-v4-pro` the warm answer is
+`prompt_tokens_details.cached_tokens` only, which is consistent with the
+`cacheWrite: 0` those families declare.
+
+## 2. TTL: 5 minutes for an explicit block, at least 12 for an implicit one
+
+Method: **one unique prefix per time point.** A hit renews the block, so a
+schedule that re-sends the same prefix at several points measures the renewal
+rule, not the lifetime — which is exactly what the first version of this probe
+did (it re-sent one prefix at 0/1/6 min and saw 99.9 % at every step; that run is
+recorded in `/tmp/cache-ttl-2026-12-01.jsonl` and is *not* evidence of a long
+TTL). Each point below got its own ~4–5k-token prefix, one anchor request, then
+exactly one probe at that offset, with no request against that prefix in between.
+
+`qwen4-max` — explicit session cache (`x-dashscope-session-cache: enable`),
+Responses shape:
+
+| gap after the write | cached / prompt | verdict |
+|---|---|---|
+| 4 min | 4 937 / 4 943 (99.9 %) | **hit** |
+| 6 min | 0 / 5 116 · write 5 110 | **miss** — expired and rewritten |
+| 8 min | 0 / 5 101 · write 5 095 | miss |
+| 12 min | 0 / 4 963 · write 4 957 | miss |
+
+So the block dies between 4 and 6 minutes with no traffic: **the documented 300 s
+is right**, and the warm engine's 216 s refresh (84 s of margin) is neither too
+eager nor too late for this family.
+
+`glm-5.3` — implicit cache (`x-dashscope-session-cache: disable`), Completions
+shape:
+
+| gap after the write | cached / prompt | verdict |
+|---|---|---|
+| 4 min | 4 096 / 4 281 (95.7 %) | **hit** |
+| 6 min | 3 584 / 4 432 (80.9 %) | **hit** |
+| 8 min | 3 584 / 4 381 (81.8 %) | **hit** |
+| 12 min | 3 584 / 4 368 (82.1 %) | **hit** |
+
+The implicit store outlives the explicit one by at least 2.4× at this size, and
+the quota floor (128-token quanta) explains why the ratio sits at ~82 % rather
+than ~100 %: the block boundary lands on a 128-token boundary, and the tail below
+it is re-read as input.
+
+**What this changes:** nothing yet — the warm engine keeps one 216 s interval for
+every family, because the interval is bounded by the *explicit* lifetime and the
+engine cannot know which store a given model uses without reading catalog rows
+(which it already does for `modelCachesPrompt()`). The measurement makes the
+follow-up mechanical: an implicit-only family (`glm-5.3`, `kimi-k3`,
+`deepseek-v4.x`, MiniMax) could warm every ~450 s instead of 216 s — half the
+quota for the same guarantee. Recorded in `docs/TODO.md` rather than implemented,
+because it wants the 25- and 55-minute points (still running when this note was
+written) before choosing a number, and because a longer interval raises the cost
+of a single late replay.
+
+## Cost
+
+Every request here is 4–5k prompt tokens plus ≤16 output tokens. 6 anchors + 6
+probes per model, two models, one abandoned first run: well under 1 CNY at these
+models' input prices, plus the one 3.5k-token validation pair.

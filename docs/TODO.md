@@ -374,3 +374,23 @@ Evidence: `docs/notes/2026-12-01-live-catalog-inventory.md`.
   catalogue row alone. Not a problem — nothing was rejected — but it means the usual "measured
   ceiling" claim does not hold for them, and a future catalogue typo there would not be caught by a
   probe that expects a 400.
+
+## Cache TTL measured on small contexts (2026-12-01)
+
+Evidence: `docs/notes/2026-12-01-cache-ttl-small-contexts.md`.
+
+- **A per-family warm interval is now measured, not guessed.** One ~4–5k-token prefix per time point,
+  no intermediate renewals: the **explicit** session block on `qwen4-max` is alive at 4 min (99.9 %)
+  and gone at 6 (200 with a fresh `cache_write_tokens`), so 300 s holds and 216 s is right. The
+  **implicit** store on `glm-5.3` still hits at 12 min (82 %, floor at 128-token quanta). An
+  implicit-only family (`glm-5.3`, `kimi-k3`, `deepseek-v4.x`, MiniMax) could therefore warm every
+  ~450 s — half the quota for the same guarantee — and the engine already knows which store a model
+  uses (`modelCachesPrompt()` reads the catalog rows, with the family table as the fallback). Not
+  implemented yet: the 25- and 55-minute points were still running when the note was written, a
+  longer interval makes one late replay more expensive, and the change wants its own before/after on
+  real telemetry (`arrived after expiry` must not rise).
+- **A miss on the explicit path is a rewrite, not a blind replay — check the counter after any
+  DashScope change.** The qwen4-max discovery (writes now in `input_tokens_details.cache_write_tokens`,
+  `x_details` gone entirely for that model) is the second time this field has moved. Any future
+  "warming stopped on this model" report should start by printing the raw `usage` of one replay:
+  a moved counter looks exactly like a dead block.

@@ -256,12 +256,26 @@ export interface CacheUsage {
   /** Tokens billed as a cache write (explicit mode only; DashScope reports it exactly). */
   creation?: number;
   cacheType?: string;
+  /**
+   * Cache writes the provider booked on its 1-hour tier. Only a request that
+   * opts into that TTL gets any; every Cloud request this extension sends gets
+   * the 5-minute block (measured 2026-12-01: `ttl_1h_tokens: 0` while
+   * `ttl_5m_tokens` carried the whole prefix). Carried separately because it is
+   * the one field that would say the warm engine's 216 s interval is too eager.
+   */
+  creation1h?: number;
 }
 
 const firstDetail = (u: Record<string, unknown>): Record<string, unknown> | undefined => {
   const details = u.x_details;
   if (Array.isArray(details) && isRecord(details[0])) return details[0] as Record<string, unknown>;
   return undefined;
+};
+
+/** `cache_write_tokens_details` — DashScope's per-TTL split of a cache write. */
+const ttlSplit = (container: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+  const d = container?.cache_write_tokens_details;
+  return isRecord(d) ? d : undefined;
 };
 
 /**
@@ -288,21 +302,46 @@ export function parseCacheUsage(api: string, body: unknown): CacheUsage {
     return {
       input: num(usage.prompt_tokens),
       output: num(usage.completion_tokens),
-      cached: num(details?.cached_tokens) ?? num(usage.cached_tokens),
+      // Completions reports reads as `cached_tokens` and never reports a write
+      // counter at all — an explicit write on this shape is billed as ordinary
+      // input, which is exactly what `cacheWrite: 0` in the price table says.
+      cached: num(details?.cached_tokens) ?? num(usage.cached_tokens) ?? num(usage.cache_read_input_tokens),
       creation: num(details?.cache_creation_input_tokens),
       cacheType: str(details?.cache_type),
     };
   }
-  // openai-responses
+  // openai-responses. Two generations of the response shape are in the wild and
+  // both must be read:
+  //   • qwen3.x still carries the counters under `x_details[].prompt_tokens_details`
+  //     (`cache_creation_input_tokens`, `cache_type`), which is where the
+  //     extension has read them since 2.1.0 and where pi-ai never looks.
+  //   • qwen4-max (and qwen3.8-flash, measured 2026-12-01) moved the same
+  //     counters into the *top-level* `input_tokens_details` as
+  //     `cache_write_tokens` plus a `cache_write_tokens_details.{ttl_5m,ttl_1h}`
+  //     split — and qwen4-max sends **no** `x_details` at all. Reading only the
+  //     nested field made every qwen4-max write look like a miss, which feeds
+  //     `isBlindWarm()` and eventually stops the warm engine on a healthy
+  //     context.
   const top = isRecord(usage.input_tokens_details) ? usage.input_tokens_details : undefined;
   const detail = firstDetail(usage);
   const nested = detail && isRecord(detail.prompt_tokens_details) ? detail.prompt_tokens_details : undefined;
+  const split = ttlSplit(top) ?? ttlSplit(nested);
+  const writeFromTop = num(top?.cache_write_tokens) ?? num(nested?.cache_write_tokens);
+  const writeFromTtl = num(split?.ttl_5m_tokens);
+  const creation1h = num(split?.ttl_1h_tokens);
+  // The TTL split is the only place the *tier* of a write is stated, so it also
+  // decides `cacheType` when a 1-hour block was booked — otherwise the field
+  // would be recorded and read by nobody.
+  const cacheType = creation1h && creation1h > 0 ? "ephemeral-1h" : str(nested?.cache_type);
   return {
     input: num(usage.input_tokens),
     output: num(usage.output_tokens),
-    cached: num(top?.cached_tokens) ?? num(nested?.cached_tokens),
-    creation: num(nested?.cache_creation_input_tokens),
-    cacheType: str(nested?.cache_type),
+    cached: num(top?.cached_tokens) ?? num(nested?.cached_tokens) ?? num(top?.cache_read_input_tokens),
+    creation: num(nested?.cache_creation_input_tokens) ?? writeFromTop ?? writeFromTtl,
+    cacheType,
+    // Only present when the provider actually reports the split, so telemetry
+    // rows stay free of `undefined` keys.
+    ...(creation1h !== undefined ? { creation1h } : {}),
   };
 }
 

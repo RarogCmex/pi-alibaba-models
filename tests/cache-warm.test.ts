@@ -362,6 +362,75 @@ describe("parseCacheUsage", () => {
     assert.deepEqual(parseCacheUsage("openai-responses", {}), {});
     assert.deepEqual(parseCacheUsage("openai-responses", undefined), {});
   });
+
+  it("reads the newer top-level write counter qwen4-max sends — and no x_details", () => {
+    // Captured 2026-12-01 from the Beijing workspace domain. `qwen4-max` sends
+    // no `x_details` at all: the counters live in `input_tokens_details` as
+    // `cached_tokens` / `cache_write_tokens` plus a per-TTL split. Reading only
+    // the nested legacy field made every qwen4-max write look like a miss,
+    // which feeds isBlindWarm() and eventually stops the warm engine.
+    const cold = {
+      input_tokens: 2364,
+      output_tokens: 12,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: 2358,
+        cache_write_tokens_details: { ttl_5m_tokens: 2358, ttl_1h_tokens: 0 },
+      },
+    };
+    assert.deepEqual(parseCacheUsage("openai-responses", { usage: cold }), {
+      input: 2364, output: 12, cached: 0, creation: 2358, cacheType: undefined, creation1h: 0,
+    });
+
+    const warm = {
+      input_tokens: 2364,
+      output_tokens: 13,
+      input_tokens_details: {
+        cached_tokens: 2358,
+        cache_write_tokens: 0,
+        cache_write_tokens_details: { ttl_5m_tokens: 0, ttl_1h_tokens: 0 },
+      },
+    };
+    assert.deepEqual(parseCacheUsage("openai-responses", { usage: warm }), {
+      input: 2364, output: 13, cached: 2358, creation: 0, cacheType: undefined, creation1h: 0,
+    });
+  });
+
+  it("prefers the legacy nested counter when both are present (qwen3.x sends both)", () => {
+    // qwen3.8-flash carries `x_details[].prompt_tokens_details` *and* the new
+    // top-level pair with the same numbers; either path must give one answer.
+    const both = {
+      input_tokens: 2547,
+      output_tokens: 16,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: 2541,
+        cache_write_tokens_details: { ttl_5m_tokens: 2541, ttl_1h_tokens: 0 },
+      },
+      x_details: [{ prompt_tokens_details: { cached_tokens: 0, cache_type: "ephemeral", cache_creation_input_tokens: 2541 } }],
+    };
+    assert.deepEqual(parseCacheUsage("openai-responses", { usage: both }), {
+      input: 2547, output: 16, cached: 0, creation: 2541, cacheType: "ephemeral", creation1h: 0,
+    });
+  });
+
+  it("names the 1-hour tier when a write was booked on it", () => {
+    // The TTL split is the only place the *tier* of a write is stated. No Cloud
+    // request this extension sends opts into 1h (measured: ttl_1h_tokens 0 on
+    // every turn), but if one ever does, telemetry must not call it a 5m block.
+    const hourly = {
+      input_tokens: 900,
+      output_tokens: 4,
+      input_tokens_details: {
+        cached_tokens: 0,
+        cache_write_tokens: 896,
+        cache_write_tokens_details: { ttl_5m_tokens: 0, ttl_1h_tokens: 896 },
+      },
+    };
+    const parsed = parseCacheUsage("openai-responses", { usage: hourly });
+    assert.equal(parsed.cacheType, "ephemeral-1h");
+    assert.equal(parsed.creation1h, 896);
+  });
 });
 
 describe("cacheFieldsFromStreamEvent", () => {
