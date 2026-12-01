@@ -195,9 +195,14 @@ rejections.
   `kimi-k3.1-pro`, `glm-5.2`, `deepseek-v4-pro`, `MiniMax/MiniMax-M3.1-Flash`):
   derived, not measured — see Method. `qwen4-max`'s derived request cap is
   `min(1 000 000, 991 808, 983 616) = 983 616`, which matches Alibaba's own
-  documented "983 616 while thinking" exactly, so no measurement is pending
-  there; the Responses card declares 767 220 (0.78 ×), 3 % under the 792 945
-  measured for the qwen3.8 generation.
+  documented "983 616 while thinking" exactly, so the request side needs no
+  probe at all. The **Responses** side is the one number a probe could improve,
+  and it is deliberately left alone: the card declares 767 220
+  (`0.78 × 983 616`), 3 % under the 792 945 measured for the qwen3.8 generation,
+  and the only way to raise it is one ~1.15 M-token truncated request priced at
+  ~8 CNY (800k × 10 CNY/M). Operator decision on 2026-12-01: **keep it derived**.
+  The same reasoning applies to the other five ids, whose request caps are
+  estimates anyway.
 - **The 10-reference editing limit.** `qwen-image-2.1*` accepts up to 10
   references and `wan2.7-image-pro` up to 9, but the `alibaba_image` tool's
   schema has carried a 3-reference cap since 2.5.x. Raising it is a contract and

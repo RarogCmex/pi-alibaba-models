@@ -348,6 +348,13 @@ Evidence: `docs/notes/2026-12-01-live-catalog-inventory.md`.
   `/alibaba → Status` labels `derived`. Re-measuring needs the oversized-prompt probe, which on this
   deployment took minutes per 1 M-context model for a ~4.8 MB upload; run it in the background next
   time, one model at a time, and record the wall time as part of the cost.
+- **`qwen4-max`'s Responses cap stays derived — decided, do not re-open without asking.** The card
+  declares 767 220 (`0.78 × 983 616`); the measured value is probably ~792 900 (the qwen3.8
+  generation measured 792 907–800 056), i.e. 3 % of early compaction. The only way to get it is one
+  ~1.15 M-token truncated request at `qwen4-max`'s 10 CNY/M input, ≈ 8 CNY. Operator declined that
+  spend on 2026-12-01: the 3 % is not worth it, and the guard errs toward compacting early rather
+  than toward the silent middle-truncation it exists to prevent. Revisit only if a long-session
+  workload makes the 25k tokens visible.
 - **More reference images than the tool accepts.** `qwen-image-2.1*` takes up to 10 references and
   `wan2.7-image-pro` up to 9, while `alibaba_image`/`/alibaba image` cap at 3. Raising it means
   a per-model limit in the schema (`maxItems` is not conditional) plus a validation split between
