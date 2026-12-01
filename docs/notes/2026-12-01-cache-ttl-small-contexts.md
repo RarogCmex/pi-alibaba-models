@@ -86,33 +86,45 @@ Responses shape:
 
 So the block dies between 4 and 6 minutes with no traffic: **the documented 300 s
 is right**, and the warm engine's 216 s refresh (84 s of margin) is neither too
-eager nor too late for this family.
+eager nor too late for this family. Five independent points (6, 8, 12, 25, 55 min)
+all missed and all rewrote, so this side of the curve is solid.
 
 `glm-5.3` — implicit cache (`x-dashscope-session-cache: disable`), Completions
-shape:
+shape. Two independent runs, each with its own set of unique prefixes:
 
-| gap after the write | cached / prompt | verdict |
+| gap after the write | run 1 | run 2 |
 |---|---|---|
-| 4 min | 4 096 / 4 281 (95.7 %) | **hit** |
-| 6 min | 3 584 / 4 432 (80.9 %) | **hit** |
-| 8 min | 3 584 / 4 381 (81.8 %) | **hit** |
-| 12 min | 3 584 / 4 368 (82.1 %) | **hit** |
+| 4 min | 4 096 / 4 281 (95.7 %) **hit** | 4 352 / 4 527 (96.1 %) **hit** |
+| 6 min | 3 584 / 4 432 (80.9 %) **hit** | 3 584 / 4 370 (82.0 %) **hit** |
+| 8 min | 3 584 / 4 381 (81.8 %) **hit** | 3 584 / 4 355 (82.3 %) **hit** |
+| 12 min | 3 584 / 4 368 (82.1 %) **hit** | 3 584 / 4 527 (79.2 %) **hit** |
+| 25 min | 3 584 / 4 281 (83.7 %) **hit** | 0 / 4 514 **miss** |
+| 55 min | 0 / 4 353 **miss** | — |
 
-The implicit store outlives the explicit one by at least 2.4× at this size, and
-the quota floor (128-token quanta) explains why the ratio sits at ~82 % rather
-than ~100 %: the block boundary lands on a 128-token boundary, and the tail below
-it is re-read as input.
+The implicit store outlives the explicit one by well over 2×, and the quota floor
+(128-token quanta) explains why the ratio sits at ~82 % rather than ~100 %: the
+block boundary lands on a 128-token boundary and the tail below it is re-read as
+input.
+
+**The 25-minute point is the honest limit of this measurement**: the two runs
+disagree, one hit and one miss on identical method, so implicit lifetime is
+reproducible up to **12 minutes** and *not* at 25. That is the same
+non-determinism the October investigation hit — a miss has more than one cause
+(eviction, replica routing, quota) and a single sample cannot tell them apart.
+Any interval chosen for an implicit family must therefore sit under 12 minutes,
+not under the observed maximum.
 
 **What this changes:** nothing yet — the warm engine keeps one 216 s interval for
 every family, because the interval is bounded by the *explicit* lifetime and the
 engine cannot know which store a given model uses without reading catalog rows
 (which it already does for `modelCachesPrompt()`). The measurement makes the
 follow-up mechanical: an implicit-only family (`glm-5.3`, `kimi-k3`,
-`deepseek-v4.x`, MiniMax) could warm every ~450 s instead of 216 s — half the
-quota for the same guarantee. Recorded in `docs/TODO.md` rather than implemented,
-because it wants the 25- and 55-minute points (still running when this note was
-written) before choosing a number, and because a longer interval raises the cost
-of a single late replay.
+`deepseek-v4.x`, MiniMax) could warm every ~450–600 s instead of 216 s — half to
+a third of the quota for a guarantee that is reproducible to 12 minutes. It is
+recorded in `docs/TODO.md` rather than implemented, because the 25-minute
+disagreement says the safe number is set by the *reproducible* bound, not the
+observed maximum, and because a longer interval makes one late replay more
+expensive.
 
 ## Cost
 

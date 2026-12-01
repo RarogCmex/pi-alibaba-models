@@ -380,15 +380,16 @@ Evidence: `docs/notes/2026-12-01-live-catalog-inventory.md`.
 Evidence: `docs/notes/2026-12-01-cache-ttl-small-contexts.md`.
 
 - **A per-family warm interval is now measured, not guessed.** One ~4–5k-token prefix per time point,
-  no intermediate renewals: the **explicit** session block on `qwen4-max` is alive at 4 min (99.9 %)
-  and gone at 6 (200 with a fresh `cache_write_tokens`), so 300 s holds and 216 s is right. The
-  **implicit** store on `glm-5.3` still hits at 12 min (82 %, floor at 128-token quanta). An
-  implicit-only family (`glm-5.3`, `kimi-k3`, `deepseek-v4.x`, MiniMax) could therefore warm every
-  ~450 s — half the quota for the same guarantee — and the engine already knows which store a model
-  uses (`modelCachesPrompt()` reads the catalog rows, with the family table as the fallback). Not
-  implemented yet: the 25- and 55-minute points were still running when the note was written, a
-  longer interval makes one late replay more expensive, and the change wants its own before/after on
-  real telemetry (`arrived after expiry` must not rise).
+  no intermediate renewals. **Explicit** (`qwen4-max`, session-cache header): alive at 4 min (99.9 %),
+  gone at 6, 8, 12, 25 and 55 — 300 s holds and 216 s is right. **Implicit** (`glm-5.3`, header
+  `disable`): alive at 4/6/8/12 min in two independent runs (95.7–82 %; the ratio is the 128-token
+  quota floor), then **the two runs disagree at 25 min** (83.7 % hit vs a miss) and 55 min missed.
+  So implicit lifetime is reproducible to **12 minutes**, not to 25. An implicit-only family
+  (`glm-5.3`, `kimi-k3`, `deepseek-v4.x`, MiniMax) could warm every ~450–600 s instead of 216 s — half
+  to a third of the quota — and the engine already knows which store a model uses
+  (`modelCachesPrompt()`). Not implemented yet: the safe number is set by the reproducible bound, a
+  longer interval makes one late replay more expensive, and the change wants a before/after on real
+  telemetry (`arrived after expiry` must not rise).
 - **A miss on the explicit path is a rewrite, not a blind replay — check the counter after any
   DashScope change.** The qwen4-max discovery (writes now in `input_tokens_details.cache_write_tokens`,
   `x_details` gone entirely for that model) is the second time this field has moved. Any future
